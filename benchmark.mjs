@@ -45,11 +45,11 @@ export async function measure({ runs, warmup, offline }, run, check, now = proce
   const timed = install(offline)
   const samples = []
   for (let i = 0; i < warmup; i++) {
-    await check()
+    await check(i > 0)
     await run(prepare)
   }
   for (let i = 0; i < runs; i++) {
-    await check()
+    await check(true)
     const start = now()
     await run(clean[0])
     await run(clean[1])
@@ -59,7 +59,7 @@ export async function measure({ runs, warmup, offline }, run, check, now = proce
     const after = now()
     samples.push({ clean: Number(end - start) / 1e9, install: Number(after - before) / 1e9 })
   }
-  await check()
+  await check(true, false)
   return samples
 }
 
@@ -142,7 +142,7 @@ export function command(cwd, [exe, ...args], signal, capture = false) {
 
 // A fresh clone starts with no generated paths, even empty or ignored directories.
 // Only installs made during this locked run can introduce these specific trees.
-export async function inspect(root, git, generated, populated) {
+export async function inspect(root, git, generated, populated, previewClean = true) {
   const tracked = new Set((await git('ls-files', '-z')).split('\0').filter(Boolean))
   const directories = new Set()
   for (const file of tracked) {
@@ -159,12 +159,17 @@ export async function inspect(root, git, generated, populated) {
       else requireState(entry.isFile() && tracked.has(path), 'Unexpected path: ' + path)
     }
   }
-  walk('')
-  const status = await git('status', '--porcelain=v1', '--ignored', '--untracked-files=normal')
+  for (const path of generated) {
+    if (populated && path.endsWith('/node_modules')) {
+      requireState(stat(join(root, path))?.isDirectory(), 'Missing dependencies: ' + path)
+    }
+  }
+  const status = await git('status', '--porcelain=v1', '--ignored=matching', '--untracked-files=normal')
   for (const line of status.split('\n').filter(Boolean)) {
     requireState(populated && /^(!!|\?\?) /.test(line) && generated.has(line.slice(3).replace(/\/$/, '')),
       'Unexpected Git status: ' + line)
   }
+  if (!previewClean) return walk('')
   const targets = new Set()
   for (const [, , flags] of clean) {
     const preview = await git('clean', '-n', flags)
@@ -174,8 +179,12 @@ export async function inspect(root, git, generated, populated) {
       targets.add(path)
     }
   }
+  // Previewing large trees takes time. Check for unexpected entries again at the boundary.
+  walk('')
   if (populated) {
-    requireState(targets.has('frameworks/angular/node_modules'), 'Missing installed dependencies')
+    for (const path of generated) {
+      if (path.endsWith('/node_modules')) requireState(targets.has(path), 'Missing dependencies: ' + path)
+    }
     console.error('Clean scope:', [...targets].join(', '))
   }
 }
@@ -216,13 +225,17 @@ async function main(args, signal) {
   const fixtures = (await git('ls-tree', '--name-only', 'HEAD:frameworks')).split('\n')
   const generated = new Set(['node_modules', 'frameworks/nuxtjs/.nuxt', 'frameworks/sveltekit/.svelte-kit',
     ...fixtures.map(name => 'frameworks/' + name + '/node_modules')])
-  const pnpm = process.platform === 'win32' && process.env.PNPM_CJS
-    ? [process.execPath, realpathSync(process.env.PNPM_CJS)] : ['pnpm']
+  let pnpm = ['pnpm']
+  if (process.platform === 'win32' && process.env.PNPM_CJS) {
+    const entry = process.env.PNPM_CJS
+    requireState(isAbsolute(entry) && basename(entry) === 'pnpm.cjs', 'Expected absolute path to pnpm.cjs')
+    pnpm = [process.execPath, external(root, entry)]
+  }
   const query = (...args) => command(root, [...pnpm, ...args], signal, true)
   const releaseLock = lock(root)
   try {
     let store
-    async function check() {
+    async function check(populated, previewClean) {
       for (const file of ['index.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'BISECT_START', 'sequencer']) {
         requireState(!stat(join(root, '.git', file)), 'Git operation in progress')
       }
@@ -230,11 +243,11 @@ async function main(args, signal) {
         'Checkout changed')
       requireState(!(await git('ls-files', '-v')).split('\n').some(line => !line.startsWith('H ')),
         'Unsupported index flags')
-      await inspect(root, git, generated, Boolean(store))
       requireState(external(root, output) === output && !stat(output), 'Output changed')
-      if (store) requireState(external(root, await query('store', 'path')) === store, 'Store changed')
+      if (populated) requireState(external(root, await query('store', 'path')) === store, 'Store changed')
+      await inspect(root, git, generated, populated, previewClean)
     }
-    await check()
+    await check(false, false)
     const version = await query('--version')
     requireState(version === '10.2.1', 'Requires pnpm 10.2.1')
     requireState(['false', 'undefined'].includes(await query('config', 'get', 'ignore-scripts')), 'Enable lifecycle scripts')
@@ -242,19 +255,16 @@ async function main(args, signal) {
     requireState(isAbsolute(storePath), 'Invalid store path')
     store = external(root, storePath)
     console.error('Disposable checkout:', root, '\nRunning git clean -Xfd then git clean -fd after installation')
-    let initial = true
     const samples = await measure(options, ([exe, ...args]) =>
-      command(root, [...(exe === 'pnpm' ? pnpm : [exe]), ...args], signal), async () => {
-      if (initial) initial = false
-      else await check()
-    })
+      command(root, [...(exe === 'pnpm' ? pnpm : [exe]), ...args], signal), check)
     const cleanStats = stats(samples.map(s => s.clean))
     const installStats = stats(samples.map(s => s.install))
     signal.throwIfAborted()
     publish(output, {
       schema: 1, status: 'success', commit, runs: options.runs, warmup: options.warmup,
       mode: options.offline ? 'offline' : 'default', store: 'external, warmed by preparation',
-      commands: { prepare, clean, install: install(options.offline) }, frozenLockfile: true,
+      commands: { prepare, clean, install: install(options.offline) },
+      launcher: pnpm.length === 1 ? 'pnpm' : 'node pnpm.cjs', frozenLockfile: true,
       versions: { node: process.version, git: gitVersion, pnpm: version },
       system: { os: platform(), release: release(), arch: arch(), cpu: cpus()[0]?.model ?? null,
         ramBytes: totalmem(), filesystem: null, disk: null },
@@ -266,7 +276,7 @@ async function main(args, signal) {
   }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+if (process.argv[1] && stat(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const controller = new AbortController()
   for (const name of ['SIGINT', 'SIGTERM']) process.on(name, () => controller.abort(Error(name)))
   main(process.argv.slice(2), controller.signal).catch(error => {

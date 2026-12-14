@@ -141,3 +141,32 @@ test('real subprocess exit, launch failure and interruption', async t => {
   controller.abort()
   await assert.rejects(pending, /aborted/)
 })
+
+test('custom warmups precede all destructive commands and failed checks stop the run', async () => {
+  const calls = []
+  let checks = 0
+  await assert.rejects(measure({ ...options, warmup: 2 }, async args => calls.push(args.join(' ')),
+    async populated => {
+      assert.equal(populated, checks > 0)
+      if (++checks === 3) throw Error('unexpected file')
+    }), /unexpected file/)
+  assert.deepEqual(calls, ['pnpm install', 'pnpm install'])
+})
+
+test('a small local dependency installs offline with a private store', async t => {
+  const { root, base } = sandbox(t)
+  const env = { ...process.env, npm_config_store_dir: join(base, 'store'), COREPACK_ENABLE_NETWORK: '0' }
+  const pnpm = (...args) => spawnSync('pnpm', args, { cwd: root, env, encoding: 'utf8' })
+  writeFileSync(join(root, 'package.json'), JSON.stringify({
+    name: 'fixture', packageManager: 'pnpm@10.2.1', dependencies: { local: 'file:local' }
+  }))
+  if (pnpm('--version').stdout?.trim() !== '10.2.1') return t.skip('pnpm 10.2.1 unavailable')
+  mkdirSync(join(root, 'local'))
+  writeFileSync(join(root, 'local/package.json'), '{"name":"local","version":"1.0.0"}')
+  const result = pnpm('install', '--offline', '--no-frozen-lockfile')
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  const run = args => command(root, args, new AbortController().signal)
+  writeFileSync(join(root, '.npmrc'), 'store-dir=' + join(base, 'store') + '\n')
+  await run(['pnpm', 'install', '--offline'])
+  assert.equal(JSON.parse(readFileSync(join(root, 'node_modules/local/package.json'))).version, '1.0.0')
+})
